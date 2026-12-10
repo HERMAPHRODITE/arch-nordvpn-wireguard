@@ -48,6 +48,9 @@ case "$1" in
         ;;
 esac
 
+# Sudo-Sitzung prüfen/auffrischen
+sudo -v || exit 1
+
 if ! sudo test -f "$CONF"; then
     echo "Fehler: Basis-Konfiguration $CONF nicht gefunden."
     exit 1
