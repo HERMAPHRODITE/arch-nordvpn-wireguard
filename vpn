@@ -7,10 +7,10 @@ show_help() {
     cat <<HELP
 Nutzung: vpn [OPTION | LÄNDERCODE]
 
-Minimalistischer NordVPN WireGuard-Manager mit fzf-Auswahl.
+Minimalistischer NordVPN WireGuard-Manager mit 3-Stufen-fzf-Auswahl.
 
 Optionen:
-  (keine)        Öffnet das interaktive 2-Schritt-Menü (Land -> Server)
+  (keine)        Öffnet das 3-Stufen-Menü (Land -> Stadt -> Server)
   <code>         Direktwahl eines Landes (z. B. 'vpn de', 'vpn jp', 'vpn at')
   fast           Verbindet sofort mit dem aktuell schnellsten Server
   status         Zeigt Verbindungsstatus, Endpoint und öffentliche IPv4 an
@@ -19,7 +19,7 @@ Optionen:
 
 Navigation im Menü:
   Enter          Auswahl bestätigen
-  ESC            Im Server-Menü: zurück zur Länderauswahl | Im Länder-Menü: Abbruch
+  ESC            Einen Schritt zurück (Server -> Stadt -> Land -> Abbruch)
 HELP
 }
 
@@ -31,7 +31,7 @@ case "$1" in
     status)
         if sudo wg show interfaces | grep -qw "nordvpn"; then
             ep=$(sudo wg show nordvpn endpoints | awk '{print $2}')
-            echo "Verbunden | Endpoint: $ep | IP: $(curl -4 -s ifconfig.me)"
+            echo "Verbunden | Endpoint: $ep | IP: $(curl -4 -s -m 5 ifconfig.me)"
         else
             echo "Nicht verbunden."
         fi
@@ -48,7 +48,6 @@ case "$1" in
         ;;
 esac
 
-# Sudo-Sitzung prüfen/auffrischen
 sudo -v || exit 1
 
 if ! sudo test -f "$CONF"; then
@@ -58,14 +57,26 @@ fi
 
 priv_key=$(sudo grep -Po 'PrivateKey\s*=\s*\K.*' "$CONF")
 
+# Falls aktiv und API hängt, kurz trennen
+fetch_api() {
+    local res
+    res=$(curl -4 -gs --connect-timeout 4 -m 8 "$1")
+    if [[ -z "$res" ]] && sudo wg show interfaces | grep -qw "nordvpn"; then
+        sudo wg-quick down nordvpn >/dev/null 2>&1
+        res=$(curl -4 -gs --connect-timeout 4 -m 8 "$1")
+    fi
+    echo "$res"
+}
+
 if [[ "$1" == "fast" ]]; then
-    server_sel=$(curl -4 -gs "${API}/recommendations?filters[servers_technologies][identifier]=wireguard_udp&limit=1" | \
+    server_sel=$(fetch_api "${API}/recommendations?filters[servers_technologies][identifier]=wireguard_udp&limit=1" | \
         jq -r '.[0] | "\(.hostname | split(".")[0])\tStandard\t\(.load)%\t\(.station)\t\(.technologies[] | select(.identifier=="wireguard_udp") | .metadata[] | select(.name=="public_key") | .value)"')
 else
-    countries_json=$(curl -4 -s "${API}/countries")
+    countries_json=$(fetch_api "${API}/countries")
     target_code="$1"
 
     while true; do
+        # Stufe 1: Land wählen
         if [[ -n "$target_code" ]]; then
             country_json=$(echo "$countries_json" | jq -r ".[] | select(.code==\"${target_code^^}\")")
             cid=$(echo "$country_json" | jq -r '.id')
@@ -78,19 +89,38 @@ else
             country_sel=$(echo "$countries_json" | \
                 jq -r 'sort_by(.name)[] | "\(.code | ascii_upcase)\t\(.name)\t\(.id)"' | \
                 column -t -s $'\t' | \
-                fzf --height=50% --reverse --prompt="1/2 Land (ESC = Abbruch) > " --with-nth=1,2)
+                fzf --height=50% --reverse --prompt="1/3 Land (ESC = Abbruch) > " --with-nth=1,2)
             [[ -z "$country_sel" ]] && exit 0
             cid=$(echo "$country_sel" | awk '{print $NF}')
             country_name=$(echo "$country_sel" | awk '{$1=""; $NF=""; print $0}' | xargs)
         fi
 
-        server_sel=$(curl -4 -gs "${API}/recommendations?filters[country_id]=${cid}&filters[servers_technologies][identifier]=wireguard_udp&limit=100" | \
-            jq -r 'sort_by(.load)[] | "\(.hostname | split(".")[0])\t\(.locations[0].country.city.name // "Standard")\t\(.load)%\t\(.station)\t\(.technologies[] | select(.identifier=="wireguard_udp") | .metadata[] | select(.name=="public_key") | .value)"' | \
-            column -t -s $'\t' | \
-            fzf --height=50% --reverse --prompt="2/2 ${country_name} (ESC = Zurück) > " --with-nth=1,2,3)
+        # Alle Server für das gewählte Land einmalig laden
+        servers_json=$(fetch_api "${API}/recommendations?filters[country_id]=${cid}&filters[servers_technologies][identifier]=wireguard_udp&limit=500")
 
-        [[ -n "$server_sel" ]] && break
-        target_code=""
+        while true; do
+            # Stufe 2: Städte zusammengelegt & alphabetisch sortiert wählen
+            city_sel=$(echo "$servers_json" | \
+                jq -r '[.[].locations[0].country.city.name // "Standard"] | unique | sort[]' | \
+                fzf --height=50% --reverse --prompt="2/3 Stadt in ${country_name} (ESC = Zurück) > ")
+
+            # ESC -> zurück zu Stufe 1 (Länderauswahl)
+            if [[ -z "$city_sel" ]]; then
+                target_code=""
+                break
+            fi
+
+            # Stufe 3: Einzelne Server in der gewählten Stadt (sortiert nach Auslastung)
+            server_sel=$(echo "$servers_json" | \
+                jq -r --arg city "$city_sel" '[.[] | select((.locations[0].country.city.name // "Standard") == $city)] | sort_by(.load)[] | "\(.hostname | split(".")[0])\t\(.load)%\t\(.station)\t\(.technologies[] | select(.identifier=="wireguard_udp") | .metadata[] | select(.name=="public_key") | .value)"' | \
+                column -t -s $'\t' | \
+                fzf --height=50% --reverse --prompt="3/3 ${city_sel} (ESC = Zurück) > " --with-nth=1,2)
+
+            # Server gewählt -> beide Schleifen verlassen
+            if [[ -n "$server_sel" ]]; then
+                break 2
+            fi
+        done
     done
 fi
 
