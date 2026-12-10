@@ -1,4 +1,4 @@
-# Minimal NordVPN WireGuard CLI (`vpn`)
+# arch-nordvpn-wireguard (`vpn`)
 
 Ein extrem schlankes CLI-Tool für Arch Linux, um NordVPN ohne den offiziellen Client und ohne zusätzliche `resolvconf`-Pakete über natives WireGuard (`wg-quick`) und `fzf` zu steuern.
 
