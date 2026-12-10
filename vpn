@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
 CONF="/etc/wireguard/nordvpn.conf"
-API=$(echo "aHR0cHM6Ly9hcGkubm9yZHZwbi5jb20vdjEvc2VydmVycw==" | base64 -d)
+API=$(printf '%s' "aHR0cHM6Ly9hcGkubm9yZHZwbi5jb20vdjEvc2VydmVycw==" | base64 -d)
 
 show_help() {
     cat <<HELP
@@ -23,7 +24,7 @@ Navigation im Menü:
 HELP
 }
 
-case "$1" in
+case "${1:-}" in
     -h|--help|help)
         show_help
         exit 0
@@ -51,64 +52,66 @@ esac
 sudo -v || exit 1
 
 if ! sudo test -f "$CONF"; then
-    echo "Fehler: Basis-Konfiguration $CONF nicht gefunden."
+    echo "Fehler: Basis-Konfiguration $CONF nicht gefunden." >&2
     exit 1
 fi
 
-priv_key=$(sudo grep -Po 'PrivateKey\s*=\s*\K.*' "$CONF")
+priv_key=$(sudo sed -n 's/^[[:space:]]*PrivateKey[[:space:]]*=[[:space:]]*//p' "$CONF" | tr -d '[:space:]')
+if [[ -z "$priv_key" ]]; then
+    echo "Fehler: Konnte keinen gültigen PrivateKey in $CONF finden." >&2
+    exit 1
+fi
 
 fetch_api() {
     local res
-    res=$(curl -4 -gs --connect-timeout 4 -m 8 "$1")
+    res=$(curl -4 -gs --connect-timeout 4 -m 8 "$1" || true)
     if [[ -z "$res" ]] && sudo wg show interfaces | grep -qw "nordvpn"; then
-        sudo wg-quick down nordvpn >/dev/null 2>&1
-        res=$(curl -4 -gs --connect-timeout 4 -m 8 "$1")
+        sudo wg-quick down nordvpn >/dev/null 2>&1 || true
+        res=$(curl -4 -gs --connect-timeout 4 -m 8 "$1" || true)
+    fi
+    if [[ -z "$res" ]]; then
+        echo "Fehler: NordVPN-API nicht erreichbar." >&2
+        exit 1
     fi
     echo "$res"
 }
 
-if [[ "$1" == "fast" ]]; then
-    server_sel=$(fetch_api "${API}/recommendations?filters[servers_technologies][identifier]=wireguard_udp&limit=1" | \
-        jq -r '.[0] | "\(.hostname | split(".")[0])\tStandard\t\(.load)%\t\(.station)\t\(.technologies[] | select(.identifier=="wireguard_udp") | .metadata[] | select(.name=="public_key") | .value)"')
+if [[ "${1:-}" == "fast" ]]; then
+    rec_json=$(fetch_api "${API}/recommendations?filters[servers_technologies][identifier]=wireguard_udp&limit=1")
+    server_sel=$(jq -r '.[0] | "\(.hostname | split(".")[0])\t\(.load)%\t\(.station)\t\(.technologies[] | select(.identifier=="wireguard_udp") | .metadata[] | select(.name=="public_key") | .value)"' <<< "$rec_json")
 else
     countries_json=$(fetch_api "${API}/countries")
-    target_code="$1"
+    target_code="${1:-}"
 
     while true; do
         if [[ -n "$target_code" ]]; then
-            country_json=$(echo "$countries_json" | jq -r ".[] | select(.code==\"${target_code^^}\")")
-            cid=$(echo "$country_json" | jq -r '.id')
-            country_name=$(echo "$country_json" | jq -r '.name')
-            if [[ -z "$cid" || "$cid" == "null" ]]; then
-                echo "Unbekannter Ländercode: $target_code"
+            country_json=$(jq -r --arg code "${target_code^^}" '.[] | select(.code == $code)' <<< "$countries_json")
+            cid=$(jq -r '.id // empty' <<< "$country_json")
+            country_name=$(jq -r '.name // empty' <<< "$country_json")
+            if [[ -z "$cid" ]]; then
+                echo "Unbekannter Ländercode: $target_code" >&2
                 exit 1
             fi
         else
-            country_sel=$(echo "$countries_json" | \
-                jq -r 'sort_by(.name)[] | "\(.code | ascii_upcase)\t\(.name)\t\(.id)"' | \
-                column -t -s $'\t' | \
-                fzf --height=50% --reverse --prompt="1/3 Land (ESC = Abbruch) > " --with-nth=1,2)
+            country_sel=$(jq -r 'sort_by(.name)[] | "\(.code | ascii_upcase)\t\(.name)\t\(.id)"' <<< "$countries_json" | \
+                fzf -d $'\t' --height=50% --reverse --prompt="1/3 Land (ESC = Abbruch) > " --with-nth=1,2 || true)
             [[ -z "$country_sel" ]] && exit 0
-            cid=$(echo "$country_sel" | awk '{print $NF}')
-            country_name=$(echo "$country_sel" | awk '{$1=""; $NF=""; print $0}' | xargs)
+            IFS=$'\t' read -r _ country_name cid <<< "$country_sel"
         fi
 
         servers_json=$(fetch_api "${API}/recommendations?filters[country_id]=${cid}&filters[servers_technologies][identifier]=wireguard_udp&limit=500")
 
         while true; do
-            city_sel=$(echo "$servers_json" | \
-                jq -r '[.[].locations[0].country.city.name // "Standard"] | unique | sort[]' | \
-                fzf --height=50% --reverse --prompt="2/3 Stadt in ${country_name} (ESC = Zurück) > ")
+            city_sel=$(jq -r '[.[].locations[0].country.city.name // "Standard"] | unique | sort[]' <<< "$servers_json" | \
+                fzf --height=50% --reverse --prompt="2/3 Stadt in ${country_name} (ESC = Zurück) > " || true)
 
             if [[ -z "$city_sel" ]]; then
                 target_code=""
                 break
             fi
 
-            server_sel=$(echo "$servers_json" | \
-                jq -r --arg city "$city_sel" '[.[] | select((.locations[0].country.city.name // "Standard") == $city)] | sort_by(.load)[] | "\(.hostname | split(".")[0])\t\(.load)%\t\(.station)\t\(.technologies[] | select(.identifier=="wireguard_udp") | .metadata[] | select(.name=="public_key") | .value)"' | \
-                column -t -s $'\t' | \
-                fzf --height=50% --reverse --prompt="3/3 ${city_sel} (ESC = Zurück) > " --with-nth=1,2)
+            server_sel=$(jq -r --arg city "$city_sel" '[.[] | select((.locations[0].country.city.name // "Standard") == $city)] | sort_by(.load)[] | "\(.hostname | split(".")[0])\t\(.load)%\t\(.station)\t\(.technologies[] | select(.identifier=="wireguard_udp") | .metadata[] | select(.name=="public_key") | .value)"' <<< "$servers_json" | \
+                fzf -d $'\t' --height=50% --reverse --prompt="3/3 ${city_sel} (ESC = Zurück) > " --with-nth=1,2 || true)
 
             if [[ -n "$server_sel" ]]; then
                 break 2
@@ -117,10 +120,22 @@ else
     done
 fi
 
-ip=$(echo "$server_sel" | awk '{print $(NF-1)}')
-pubkey=$(echo "$server_sel" | awk '{print $NF}')
+IFS=$'\t' read -r srv_name srv_load ip pubkey <<< "$server_sel"
 
-sudo tee "$CONF" > /dev/null <<EOF
+if [[ -z "${ip:-}" || -z "${pubkey:-}" ]]; then
+    echo "Fehler: Ungültige Serverdaten erhalten. $CONF bleibt unverändert." >&2
+    exit 1
+fi
+
+# Atomares, geschütztes Schreiben mit umask 077
+sudo bash -c '
+    set -euo pipefail
+    umask 077
+    tmp=$(mktemp "$1.XXXXXX")
+    trap '\''rm -f "$tmp"'\'' EXIT
+    cat > "$tmp"
+    mv -f "$tmp" "$1"
+' _ "$CONF" <<EOF
 [Interface]
 PrivateKey = $priv_key
 Address = 10.5.0.2/16
@@ -135,11 +150,8 @@ Endpoint = ${ip}:51820
 PersistentKeepalive = 25
 EOF
 
-sudo chmod 600 "$CONF"
-
 if sudo wg show interfaces | grep -qw "nordvpn"; then
-    sudo bash -c "wg syncconf nordvpn <(wg-quick strip nordvpn)"
-    echo "Server nahtlos gewechselt zu ${ip}"
-else
-    sudo wg-quick up nordvpn
+    sudo wg-quick down nordvpn
 fi
+sudo wg-quick up nordvpn
+echo "Verbunden mit ${srv_name} (${ip}, Auslastung: ${srv_load})"
