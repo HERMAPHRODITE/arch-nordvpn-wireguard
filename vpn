@@ -57,7 +57,6 @@ fi
 
 priv_key=$(sudo grep -Po 'PrivateKey\s*=\s*\K.*' "$CONF")
 
-# Falls aktiv und API hängt, kurz trennen
 fetch_api() {
     local res
     res=$(curl -4 -gs --connect-timeout 4 -m 8 "$1")
@@ -76,7 +75,6 @@ else
     target_code="$1"
 
     while true; do
-        # Stufe 1: Land wählen
         if [[ -n "$target_code" ]]; then
             country_json=$(echo "$countries_json" | jq -r ".[] | select(.code==\"${target_code^^}\")")
             cid=$(echo "$country_json" | jq -r '.id')
@@ -95,37 +93,28 @@ else
             country_name=$(echo "$country_sel" | awk '{$1=""; $NF=""; print $0}' | xargs)
         fi
 
-        # Alle Server für das gewählte Land einmalig laden
         servers_json=$(fetch_api "${API}/recommendations?filters[country_id]=${cid}&filters[servers_technologies][identifier]=wireguard_udp&limit=500")
 
         while true; do
-            # Stufe 2: Städte zusammengelegt & alphabetisch sortiert wählen
             city_sel=$(echo "$servers_json" | \
                 jq -r '[.[].locations[0].country.city.name // "Standard"] | unique | sort[]' | \
                 fzf --height=50% --reverse --prompt="2/3 Stadt in ${country_name} (ESC = Zurück) > ")
 
-            # ESC -> zurück zu Stufe 1 (Länderauswahl)
             if [[ -z "$city_sel" ]]; then
                 target_code=""
                 break
             fi
 
-            # Stufe 3: Einzelne Server in der gewählten Stadt (sortiert nach Auslastung)
             server_sel=$(echo "$servers_json" | \
                 jq -r --arg city "$city_sel" '[.[] | select((.locations[0].country.city.name // "Standard") == $city)] | sort_by(.load)[] | "\(.hostname | split(".")[0])\t\(.load)%\t\(.station)\t\(.technologies[] | select(.identifier=="wireguard_udp") | .metadata[] | select(.name=="public_key") | .value)"' | \
                 column -t -s $'\t' | \
                 fzf --height=50% --reverse --prompt="3/3 ${city_sel} (ESC = Zurück) > " --with-nth=1,2)
 
-            # Server gewählt -> beide Schleifen verlassen
             if [[ -n "$server_sel" ]]; then
                 break 2
             fi
         done
     done
-fi
-
-if sudo wg show interfaces | grep -qw "nordvpn"; then
-    sudo wg-quick down nordvpn
 fi
 
 ip=$(echo "$server_sel" | awk '{print $(NF-1)}')
@@ -135,6 +124,7 @@ sudo tee "$CONF" > /dev/null <<EOF
 [Interface]
 PrivateKey = $priv_key
 Address = 10.5.0.2/16
+MTU = 1360
 PostUp = sysctl -w net.ipv6.conf.all.disable_ipv6=1; sysctl -w net.ipv6.conf.default.disable_ipv6=1
 PreDown = sysctl -w net.ipv6.conf.all.disable_ipv6=0; sysctl -w net.ipv6.conf.default.disable_ipv6=0
 
@@ -146,4 +136,10 @@ PersistentKeepalive = 25
 EOF
 
 sudo chmod 600 "$CONF"
-sudo wg-quick up nordvpn
+
+if sudo wg show interfaces | grep -qw "nordvpn"; then
+    sudo bash -c "wg syncconf nordvpn <(wg-quick strip nordvpn)"
+    echo "Server nahtlos gewechselt zu ${ip}"
+else
+    sudo wg-quick up nordvpn
+fi
