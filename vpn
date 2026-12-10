@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+
+CONF="/etc/wireguard/nordvpn.conf"
+API=$(echo "aHR0cHM6Ly9hcGkubm9yZHZwbi5jb20vdjEvc2VydmVycw==" | base64 -d)
+
+show_help() {
+    cat <<HELP
+Nutzung: vpn [OPTION | LÄNDERCODE]
+
+Minimalistischer NordVPN WireGuard-Manager mit fzf-Auswahl.
+
+Optionen:
+  (keine)        Öffnet das interaktive 2-Schritt-Menü (Land -> Server)
+  <code>         Direktwahl eines Landes (z. B. 'vpn de', 'vpn jp', 'vpn at')
+  fast           Verbindet sofort mit dem aktuell schnellsten Server
+  status         Zeigt Verbindungsstatus, Endpoint und öffentliche IPv4 an
+  off            Trennt die VPN-Verbindung und aktiviert IPv6 wieder
+  -h, --help     Zeigt diese Hilfe an
+
+Navigation im Menü:
+  Enter          Auswahl bestätigen
+  ESC            Im Server-Menü: zurück zur Länderauswahl | Im Länder-Menü: Abbruch
+HELP
+}
+
+case "$1" in
+    -h|--help|help)
+        show_help
+        exit 0
+        ;;
+    status)
+        if sudo wg show interfaces | grep -qw "nordvpn"; then
+            ep=$(sudo wg show nordvpn endpoints | awk '{print $2}')
+            echo "Verbunden | Endpoint: $ep | IP: $(curl -4 -s ifconfig.me)"
+        else
+            echo "Nicht verbunden."
+        fi
+        exit 0
+        ;;
+    off)
+        if sudo wg show interfaces | grep -qw "nordvpn"; then
+            sudo wg-quick down nordvpn
+            echo "NordVPN getrennt."
+        else
+            echo "War nicht verbunden."
+        fi
+        exit 0
+        ;;
+esac
+
+if ! sudo test -f "$CONF"; then
+    echo "Fehler: Basis-Konfiguration $CONF nicht gefunden."
+    exit 1
+fi
+
+priv_key=$(sudo grep -Po 'PrivateKey\s*=\s*\K.*' "$CONF")
+
+if [[ "$1" == "fast" ]]; then
+    server_sel=$(curl -4 -gs "${API}/recommendations?filters[servers_technologies][identifier]=wireguard_udp&limit=1" | \
+        jq -r '.[0] | "\(.hostname | split(".")[0])\tStandard\t\(.load)%\t\(.station)\t\(.technologies[] | select(.identifier=="wireguard_udp") | .metadata[] | select(.name=="public_key") | .value)"')
+else
+    countries_json=$(curl -4 -s "${API}/countries")
+    target_code="$1"
+
+    while true; do
+        if [[ -n "$target_code" ]]; then
+            country_json=$(echo "$countries_json" | jq -r ".[] | select(.code==\"${target_code^^}\")")
+            cid=$(echo "$country_json" | jq -r '.id')
+            country_name=$(echo "$country_json" | jq -r '.name')
+            if [[ -z "$cid" || "$cid" == "null" ]]; then
+                echo "Unbekannter Ländercode: $target_code"
+                exit 1
+            fi
+        else
+            country_sel=$(echo "$countries_json" | \
+                jq -r 'sort_by(.name)[] | "\(.code | ascii_upcase)\t\(.name)\t\(.id)"' | \
+                column -t -s $'\t' | \
+                fzf --height=50% --reverse --prompt="1/2 Land (ESC = Abbruch) > " --with-nth=1,2)
+            [[ -z "$country_sel" ]] && exit 0
+            cid=$(echo "$country_sel" | awk '{print $NF}')
+            country_name=$(echo "$country_sel" | awk '{$1=""; $NF=""; print $0}' | xargs)
+        fi
+
+        server_sel=$(curl -4 -gs "${API}/recommendations?filters[country_id]=${cid}&filters[servers_technologies][identifier]=wireguard_udp&limit=100" | \
+            jq -r 'sort_by(.load)[] | "\(.hostname | split(".")[0])\t\(.locations[0].country.city.name // "Standard")\t\(.load)%\t\(.station)\t\(.technologies[] | select(.identifier=="wireguard_udp") | .metadata[] | select(.name=="public_key") | .value)"' | \
+            column -t -s $'\t' | \
+            fzf --height=50% --reverse --prompt="2/2 ${country_name} (ESC = Zurück) > " --with-nth=1,2,3)
+
+        [[ -n "$server_sel" ]] && break
+        target_code=""
+    done
+fi
+
+if sudo wg show interfaces | grep -qw "nordvpn"; then
+    sudo wg-quick down nordvpn
+fi
+
+ip=$(echo "$server_sel" | awk '{print $(NF-1)}')
+pubkey=$(echo "$server_sel" | awk '{print $NF}')
+
+sudo tee "$CONF" > /dev/null <<EOF
+[Interface]
+PrivateKey = $priv_key
+Address = 10.5.0.2/16
+PostUp = sysctl -w net.ipv6.conf.all.disable_ipv6=1; sysctl -w net.ipv6.conf.default.disable_ipv6=1
+PreDown = sysctl -w net.ipv6.conf.all.disable_ipv6=0; sysctl -w net.ipv6.conf.default.disable_ipv6=0
+
+[Peer]
+PublicKey = $pubkey
+AllowedIPs = 0.0.0.0/0
+Endpoint = ${ip}:51820
+PersistentKeepalive = 25
+EOF
+
+sudo chmod 600 "$CONF"
+sudo wg-quick up nordvpn
